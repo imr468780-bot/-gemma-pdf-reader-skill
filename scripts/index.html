@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PDF Evidence Reader</title>
+</head>
+<body>
+<script>
+(function () {
+  const PDFJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+  const PDFJS_WORKER_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (window.__pdfJsLoading) return window.__pdfJsLoading;
+    window.__pdfJsLoading = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = PDFJS_URL;
+      script.onload = () => {
+        if (!window.pdfjsLib) return reject(new Error("PDF.js loaded but pdfjsLib was not found."));
+        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
+        resolve(window.pdfjsLib);
+      };
+      script.onerror = () => reject(new Error("Could not load PDF.js. Check internet access and CDN availability."));
+      document.head.appendChild(script);
+    });
+    return window.__pdfJsLoading;
+  }
+
+  window.ai_edge_gallery_get_result = async (data) => {
+    try {
+      const input = typeof data === "string" ? JSON.parse(data) : data;
+      if (!input || typeof input.pdf_url !== "string" || !input.pdf_url.trim()) {
+        throw new Error("pdf_url is required. Provide a direct, publicly accessible HTTPS PDF URL.");
+      }
+      const url = new URL(input.pdf_url);
+      if (url.protocol !== "https:") throw new Error("Only HTTPS PDF URLs are accepted.");
+
+      const start = Number.isInteger(input.start_page) && input.start_page > 0 ? input.start_page : 1;
+      const end = Number.isInteger(input.end_page) && input.end_page >= start ? input.end_page : start;
+      if (end - start + 1 > 10) throw new Error("Read at most 10 pages per call. Split the request into smaller page ranges.");
+      const maxChars = Math.min(30000, Math.max(1000, Number(input.max_chars) || 24000));
+
+      const pdfjs = await loadPdfJs();
+      let pdf;
+      try {
+        pdf = await pdfjs.getDocument({ url: url.href, withCredentials: false }).promise;
+      } catch (e) {
+        throw new Error("Could not open the PDF. The URL may require login, block cross-origin access (CORS), or not point directly to a PDF. Details: " + e.message);
+      }
+
+      if (start > pdf.numPages) throw new Error("start_page exceeds the PDF page count (" + pdf.numPages + ").");
+      const actualEnd = Math.min(end, pdf.numPages);
+      const pages = [];
+      let chars = 0;
+
+      for (let pageNo = start; pageNo <= actualEnd; pageNo++) {
+        const page = await pdf.getPage(pageNo);
+        const content = await page.getTextContent();
+        const text = content.items.map(item => item.str || "").join(" ").replace(/[ \t]+/g, " ").trim();
+        const pageText = text || "[NO SELECTABLE TEXT — this page may be scanned or image-only; OCR is required.]";
+        const remaining = maxChars - chars;
+        if (remaining <= 0) {
+          pages.push({ pdf_page: pageNo, text: "[OUTPUT CHARACTER LIMIT REACHED. Request this page range in a separate call.]" });
+          continue;
+        }
+        const clipped = pageText.slice(0, remaining);
+        pages.push({ pdf_page: pageNo, text: clipped });
+        chars += clipped.length;
+      }
+
+      return JSON.stringify({
+        result: {
+          source_url: url.href,
+          total_pages: pdf.numPages,
+          requested_range: { start_page: start, end_page: actualEnd },
+          extracted_pages: pages,
+          output_truncated: chars >= maxChars,
+          note: "Page numbers are PDF page indices. Printed page numbers may differ. Text extraction does not perform OCR."
+        }
+      });
+    } catch (error) {
+      return JSON.stringify({ error: error && error.message ? error.message : String(error) });
+    }
+  };
+})();
+</script>
+</body>
+</html>
